@@ -81,9 +81,12 @@ def emqx_ingest_rule(name, topic, ingest_url, ingest_key, auth,
     )
 
 
-def emqx_rules(location_topics, traccar_url, auth):
+def emqx_rules(location_topic, homestation_topic, traccar_url, auth):
     """Every position topic goes to Traccar: the collar's own (LTE GNSS fixes)
-    and the home station's (home presence and positions relayed from LoRa)."""
+    and the home station's (home presence and positions relayed from LoRa).
+
+    The home station also sends the room the collar's presence model guesses
+    and its presence state; Traccar keeps them as position attributes."""
     emqx_cleanup("rules", auth)
     emqx_cleanup("resources", auth)
 
@@ -112,22 +115,32 @@ def emqx_rules(location_topics, traccar_url, auth):
         "&accuracy=${accuracy}&batt=${batt_lvl}&sat=${satellites}"
     )
 
-    for location_topic in location_topics:
-        sql = (
-            "SELECT nth(1, split(payload.msg, ',')) as latitude, "
-            "nth(2, split(payload.msg, ',')) as longitude, "
-            "nth(3, split(payload.msg, ',')) as satellites, "
-            "nth(4, split(payload.msg, ',')) as accuracy, "
-            "nth(5, split(payload.msg, ',')) as batt_lvl, "
-            f'clientid FROM "{location_topic}"'
-        )
+    fields = (
+        "nth(1, split(payload.msg, ',')) as latitude, "
+        "nth(2, split(payload.msg, ',')) as longitude, "
+        "nth(3, split(payload.msg, ',')) as satellites, "
+        "nth(4, split(payload.msg, ',')) as accuracy, "
+        "nth(5, split(payload.msg, ',')) as batt_lvl, "
+    )
+    # Home stations from before rooms send five fields; 255 is unknown, as the station sends it.
+    indoor_fields = (
+        "CASE WHEN length(split(payload.msg, ',')) >= 7 "
+        "THEN nth(6, split(payload.msg, ',')) ELSE '255' END as room, "
+        "CASE WHEN length(split(payload.msg, ',')) >= 7 "
+        "THEN nth(7, split(payload.msg, ',')) ELSE '255' END as presence, "
+    )
+    rules = [
+        (location_topic, fields, template),
+        (homestation_topic, fields + indoor_fields, template + "&room=${room}&presence=${presence}"),
+    ]
+    for topic, selected, topic_template in rules:
         emqx_add_rule(
-            sql,
+            f'SELECT {selected}clientid FROM "{topic}"',
             f"{TAG}: position -> Traccar",
-            template,
+            topic_template,
             resource,
             auth,
-            location_topic,
+            topic,
         )
 
 
@@ -220,7 +233,7 @@ def main():
     if not ingest_key:
         sys.exit("set FMC_INGEST_KEY")
 
-    emqx_rules([args.location_topic, args.homestation_topic], args.traccar_url, auth)
+    emqx_rules(args.location_topic, args.homestation_topic, args.traccar_url, auth)
     emqx_ingest_rule("WiFi scan", args.wifi_scan_topic, args.wifi_scan_url, ingest_key, auth)
     emqx_ingest_rule("cell scan", args.cell_scan_topic, args.cell_scan_url, ingest_key, auth)
     emqx_ingest_rule("GNSS fix", args.location_topic, args.gnss_fix_url, ingest_key, auth,
